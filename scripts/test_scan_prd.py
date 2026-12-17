@@ -556,6 +556,279 @@ class ScanPrdTest(unittest.TestCase):
         self.assertEqual(len(result["files"]), 2)
         self.assertEqual(result["acknowledged"], 2)
 
+    # ---------- 格式强约束：--profile / --deferred ----------
+    def profiled(self, text: str, profile: str | None = None, deferred: str | list[str] | None = None):
+        findings, _ = scan_prd.scan_file(self.write("profile.md", text), profile=profile, deferred=deferred)
+        return [f.code for f in findings]
+
+    def test_profile_a_allows_ordered_list_without_title(self) -> None:
+        text = "1. 标签为空时展示提示区，不阻止保存。\n2. 提示文案随币种变化。\n"
+        self.assertEqual(self.profiled(text, "A"), [])
+
+    def test_profile_bc_require_unique_unnumbered_title(self) -> None:
+        missing = "## 1. 背景\n\n正文。\n"
+        duplicated = "# 总标题\n\n# 第二个总标题\n\n## 1. 背景\n\n正文。\n"
+        for profile in ("B", "C"):
+            with self.subTest(profile=profile, case="missing"):
+                self.assertIn("PROFILE_TITLE", self.profiled(missing, profile))
+            with self.subTest(profile=profile, case="duplicated"):
+                self.assertIn("PROFILE_TITLE", self.profiled(duplicated, profile))
+        # 不应报：唯一无编号总标题 + 至少一个二级章节
+        valid = "# 总标题\n\n## 1. 背景\n\n### 1.1 范围\n\n## 2. 页面改动\n"
+        for profile in ("B", "C"):
+            with self.subTest(profile=profile, case="valid"):
+                self.assertEqual(self.profiled(valid, profile), [])
+
+    def test_profile_bc_require_level_two_section(self) -> None:
+        text = "# 总标题\n\n正文只有一级标题。\n"
+        for profile in ("B", "C"):
+            with self.subTest(profile=profile):
+                self.assertIn("PROFILE_SECTION", self.profiled(text, profile))
+        # 不应报：A 档不要求总标题与二级章节
+        self.assertEqual(self.profiled(text, "A"), [])
+
+    def test_section_numbering_gap_dup_and_orphan(self) -> None:
+        text = ("# 总标题\n\n## 1. 背景\n\n## 3. 跳号\n\n## 1. 重复\n\n"
+                "### 2.1 孤儿子节\n")
+        codes = self.profiled(text, "B")
+        self.assertIn("NUMBERING_GAP", codes)
+        self.assertIn("NUMBERING_DUP", codes)
+        self.assertIn("NUMBERING_ORPHAN", codes)
+        # 不应报：连续、不重复、父节齐全
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n\n### 1.1 范围\n\n### 1.2 规则\n\n## 2. 页面\n", "B"), [])
+
+    def test_numbering_inside_code_blocks_is_ignored(self) -> None:
+        text = ("# 总标题\n\n## 1. 背景\n\n```md\n## 5. 代码块里的编号\n\n### 5.9 代码块孤儿子节\n```\n\n"
+                "正文引用 `## 7. 行内编号` 结束。\n")
+        self.assertEqual(self.profiled(text, "B"), [])
+
+    def test_profile_handles_single_line_document(self) -> None:
+        self.assertEqual(self.profiled("只有一行的短文档。", "A"), [])
+        codes = self.profiled("只有一行的短文档。", "B")
+        self.assertIn("PROFILE_TITLE", codes)
+        self.assertIn("PROFILE_SECTION", codes)
+
+    def test_tbd_requires_authorized_question_id(self) -> None:
+        base = "# 总标题\n\n## 1. 背景\n\n"
+        without_id = base + "提示文案：待确认。\n"
+        unauthorized = base + "提示文案：待确认（Q-002，用户已明确暂缓）。\n"
+        authorized = base + "提示文案：待确认（Q-001，用户已明确暂缓）。\n"
+        self.assertIn("TBD_NO_ID", self.profiled(without_id, "B", "Q-001"))
+        self.assertIn("TBD_NOT_AUTHORIZED", self.profiled(unauthorized, "B", "Q-001"))
+        self.assertEqual(self.profiled(authorized, "B", "Q-001"), [])
+        # 不给白名单时任何编号都不算获准
+        self.assertIn("TBD_NOT_AUTHORIZED", self.profiled(authorized, "B"))
+
+    def test_without_profile_old_behavior_unchanged(self) -> None:
+        text = ("## 1. 背景\n\n## 3. 跳号\n\n### 2.1 孤儿子节\n\n"
+                "提示文案：待确认（Q-001）。\n")
+        findings, _ = scan_prd.scan_file(self.write("legacy.md", text))
+        self.assertEqual(findings, [])
+        code, result = self.cli(self.dir / "legacy.md")
+        self.assertEqual(code, 0)
+        # 不给 --profile 时 JSON 不带这两个键（契约收窄：不再输出恒为空的 profile/deferred）
+        self.assertNotIn("profile", result)
+        self.assertNotIn("deferred", result)
+
+    def test_cli_profile_json_carries_profile_and_deferred(self) -> None:
+        file = self.write("t.md", "# 总标题\n\n## 2. 跳号\n\n提示文案：待确认。\n")
+        code, result = self.cli("--profile", "B", "--deferred", "Q-001,Q-002", file)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["profile"], "B")
+        self.assertEqual(result["deferred"], ["Q-001", "Q-002"])
+        self.assertEqual({item["code"] for item in result["files"][0]["findings"]},
+                         {"NUMBERING_GAP", "TBD_NO_ID"})
+
+    def test_cli_invalid_profile_and_deferred_are_configuration_errors(self) -> None:
+        file = self.write("t.md", "# 总标题\n\n## 1. 背景\n")
+        self.assertEqual(self.cli("--profile", "D", file)[0], 2)
+        self.assertEqual(self.cli("--profile", "B", "--deferred", "Q-1", file)[0], 2)
+        with self.assertRaises(ValueError):
+            scan_prd.scan_file(file, profile="D")
+        with self.assertRaises(ValueError):
+            scan_prd.scan_profile("# 总标题\n", "D")
+
+    # ---------- 格式强约束：待确认逐处绑定编号 ----------
+    def test_tbd_id_must_be_bound_per_occurrence_not_borrowed(self) -> None:
+        base = "# 总标题\n\n## 1. 背景\n\n"
+        # 应报：第二处「待确认」不能借用同一行第一处的编号
+        for row in ("文案待确认（Q-001），权限待确认。\n", "文案待确认（Q-001）；权限待确认。\n",
+                    "文案待确认（Q-001）、权限待确认。\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.profiled(base + row, "B", "Q-001"), ["TBD_NO_ID"])
+        # 不应报：两处各自带编号
+        self.assertEqual(self.profiled(base + "文案待确认（Q-001），权限待确认（Q-001）。\n", "B", "Q-001"), [])
+        # 不应报：集中列出，编号在同一个分句的词前
+        self.assertEqual(self.profiled(base + "Q-001：文案待确认与权限待确认。\n", "B", "Q-001"), [])
+
+    def test_tbd_each_occurrence_is_judged_separately(self) -> None:
+        base = "# 总标题\n\n## 1. 背景\n\n"
+        # 一行两处都缺编号 → 两处各报一条
+        self.assertEqual(self.profiled(base + "文案待确认，权限待确认。\n", "B"), ["TBD_NO_ID", "TBD_NO_ID"])
+        # 一行两处编号都未获准 → 两处各报一条
+        self.assertEqual(self.profiled(base + "文案待确认（Q-002），权限待确认（Q-003）。\n", "B", "Q-001"),
+                         ["TBD_NOT_AUTHORIZED", "TBD_NOT_AUTHORIZED"])
+        # 不应报：一处获准、一处带自己的获准编号
+        self.assertEqual(self.profiled(base + "文案待确认（Q-001），权限待确认（Q-001）。\n", "B", "Q-001"), [])
+
+    def test_tbd_id_rejects_longer_token(self) -> None:
+        base = "# 总标题\n\n## 1. 背景\n\n"
+        # 应报：Q-001x / Q-0011 / Q-001-2 / Q-001_a 都不是完整编号
+        for row in ("提示文案待确认（Q-001x）。\n", "提示文案待确认（Q-0011）。\n",
+                    "提示文案待确认（Q-001-2）。\n", "提示文案待确认（Q-001_a）。\n",
+                    "Q-001x：提示文案待确认。\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.profiled(base + row, "B", "Q-001"), ["TBD_NO_ID"])
+        # 不应报：完整编号，括号类型与有无空格都允许
+        for row in ("提示文案待确认（Q-001）。\n", "提示文案待确认 (Q-001)。\n",
+                    "提示文案待确认【Q-001】。\n", "提示文案待确认 [Q-001]。\n",
+                    "提示文案待确认 Q-001。\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.profiled(base + row, "B", "Q-001"), [])
+
+    def test_tbd_id_before_word_binds_only_within_clause(self) -> None:
+        base = "# 总标题\n\n## 1. 背景\n\n"
+        # 不应报：词前同一分句内紧邻的完整编号
+        for row in ("Q-001：提示文案待确认。\n", "（Q-001）提示文案待确认。\n",
+                    "Q-001 提示文案待确认。\n", "【Q-001】: 提示文案待确认。\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.profiled(base + row, "B", "Q-001"), [])
+        # 应报：跨分句不借号
+        self.assertEqual(self.profiled(base + "Q-001：已解决，权限待确认。\n", "B", "Q-001"), ["TBD_NO_ID"])
+        # 应报：编号前紧跟字母/数字/下划线/连字符，不算完整编号
+        for row in ("XQ-001：提示文案待确认。\n", "9Q-001：提示文案待确认。\n",
+                    "_Q-001：提示文案待确认。\n", "-Q-001：提示文案待确认。\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.profiled(base + row, "B", "Q-001"), ["TBD_NO_ID"])
+        # 应报：词后只允许空格和一个开括号，冒号不算
+        self.assertEqual(self.profiled(base + "提示文案待确认：Q-001。\n", "B", "Q-001"), ["TBD_NO_ID"])
+        # 应报：两个开括号也不算紧邻
+        self.assertEqual(self.profiled(base + "提示文案待确认（（Q-001）。\n", "B", "Q-001"), ["TBD_NO_ID"])
+
+    def test_tbd_negation_in_same_clause_is_not_reported(self) -> None:
+        base = "# 总标题\n\n## 1. 背景\n\n"
+        # 不应报：同一分句词前有否定词
+        for row in ("无需等待确认。\n", "无待确认事项。\n", "本版本没有待确认项。\n",
+                    "暂无待确认。\n", "不再保留待确认标记。\n", "本版无改动：无需等待确认。\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.profiled(base + row, "B"), [])
+        # 应报：否定词在别的分句，不能抑制本处
+        self.assertEqual(self.profiled(base + "无需等待确认，权限待确认。\n", "B"), ["TBD_NO_ID"])
+        self.assertEqual(self.profiled(base + "本版无改动：权限待确认。\n", "B"), ["TBD_NO_ID"])
+        # 应报：否定词在词后不算
+        self.assertEqual(self.profiled(base + "权限待确认，无需处理。\n", "B"), ["TBD_NO_ID"])
+
+    # ---------- 格式强约束：章节结构 ----------
+    def test_profile_bc_reject_numbered_or_extra_level_one_title(self) -> None:
+        numbered = "# 1. 总标题\n\n## 1. 背景\n\n正文。\n"
+        extra_numbered = "# 总标题\n\n# 2. 第二个总标题\n\n## 1. 背景\n\n正文。\n"
+        extra = "# 总标题\n\n# 第二个总标题\n\n## 1. 背景\n\n正文。\n"
+        for profile in ("B", "C"):
+            for case, text in (("numbered", numbered), ("extra_numbered", extra_numbered), ("extra", extra)):
+                with self.subTest(profile=profile, case=case):
+                    self.assertEqual(self.profiled(text, profile), ["PROFILE_TITLE"])
+        # 不应报：唯一且不编号的一级标题
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n", "B"), [])
+        # 不应报：版本号不是章节编号
+        self.assertEqual(self.profiled("# 3.2.0 发布说明\n\n## 1. 背景\n", "B"), [])
+        # A 档不要求总标题，但已有编号标题仍按层级规则检查
+        self.assertEqual(self.profiled("# 1. 总标题\n\n## 1. 背景\n", "A"), ["NUMBERING_LEVEL"])
+
+    def test_profile_bc_require_numbered_subsections(self) -> None:
+        text = "# 总标题\n\n## 背景\n\n### 范围\n"
+        for profile in ("B", "C"):
+            with self.subTest(profile=profile):
+                self.assertEqual(self.profiled(text, profile), ["PROFILE_SECTION", "PROFILE_SECTION"])
+        # 不应报：A 档不做章节编号要求
+        self.assertEqual(self.profiled(text, "A"), [])
+        # 不应报：二级及以下都带编号
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n\n### 1.1 范围\n", "B"), [])
+
+    def test_numbering_level_must_match_heading_level(self) -> None:
+        mismatch = "# 总标题\n\n## 1.1 背景\n\n### 1.1.1 范围\n"
+        for profile in ("A", "B", "C"):
+            with self.subTest(profile=profile):
+                self.assertEqual(self.profiled(mismatch, profile), ["NUMBERING_LEVEL", "NUMBERING_LEVEL"])
+        # 不应报：编号深度 = 标题层级 − 1
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n\n### 1.1 范围\n\n#### 1.1.1 细节\n", "B"), [])
+
+    def test_version_number_heading_is_not_section_number(self) -> None:
+        text = "# 总标题\n\n## 3.2.0 发布\n\n正文。\n"
+        for profile in ("B", "C"):
+            with self.subTest(profile=profile):
+                self.assertEqual(self.profiled(text, profile), [])
+        # 版本号标题不参与连续性，也不算缺编号
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n\n## 2.0.0 发布\n\n## 2. 页面\n", "B"), [])
+        # 应报：深度不足 3 的 0 结尾仍是章节编号，层级不符要报
+        self.assertEqual(self.profiled("# 总标题\n\n## 1.0 背景\n", "B"), ["NUMBERING_LEVEL"])
+
+    def test_numbering_orphan_requires_preceding_matching_parent(self) -> None:
+        before_parent = "# 总标题\n\n### 1.1 范围\n\n## 1. 背景\n"
+        wrong_parent = "# 总标题\n\n## 1. 背景\n\n## 2. 页面\n\n### 1.1 范围\n"
+        for text in (before_parent, wrong_parent):
+            for profile in ("A", "B", "C"):
+                with self.subTest(text=text, profile=profile):
+                    codes = self.profiled(text, profile)
+                    self.assertIn("NUMBERING_ORPHAN", codes)
+                    # 孤儿不重复计入连续性
+                    self.assertNotIn("NUMBERING_GAP", codes)
+        # 不应报：父节在前且就是当前上级标题
+        self.assertEqual(self.profiled(
+            "# 总标题\n\n## 1. 背景\n\n### 1.1 范围\n\n### 1.2 规则\n\n## 2. 页面\n\n### 2.1 布局\n", "B"), [])
+        # 重复不重复计入连续性
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n\n## 1. 重复\n\n## 2. 页面\n", "B"),
+                         ["NUMBERING_DUP"])
+
+    def test_inline_code_after_number_is_still_numbered(self) -> None:
+        text = "# 总标题\n\n## 1. `getUserInfo`\n\n### 1.1 `detail`\n"
+        for profile in ("B", "C"):
+            with self.subTest(profile=profile):
+                self.assertEqual(self.profiled(text, profile), [])
+        # 应报：没有编号的二级标题仍要报，哪怕标题里有行内代码
+        self.assertEqual(self.profiled("# 总标题\n\n## 背景 `getUserInfo`\n", "B"), ["PROFILE_SECTION"])
+        # 不应报：围栏代码块里的编号标题仍被屏蔽
+        self.assertEqual(self.profiled("# 总标题\n\n## 1. 背景\n\n```\n## 5. `code`\n```\n", "B"), [])
+
+    # ---------- CLI：--deferred / JSON 兼容 ----------
+    def test_cli_deferred_without_profile_is_configuration_error(self) -> None:
+        file = self.write("t.md", "# 总标题\n\n## 1. 背景\n\n提示文案：待确认（Q-001）。\n")
+        code, result = self.cli("--deferred", "Q-001", file)
+        self.assertEqual(code, 2)
+        self.assertIn("--profile", result["configuration_error"])
+        # 不应报：与 --profile 同用时正常参与校验
+        code, result = self.cli("--profile", "B", "--deferred", "Q-001", file)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["profile"], "B")
+        self.assertEqual(result["deferred"], ["Q-001"])
+
+    def test_cli_json_omits_profile_keys_without_profile(self) -> None:
+        file = self.write("t.md", "# 总标题\n\n## 1. 背景\n")
+        code, result = self.cli(file)
+        self.assertEqual(code, 0)
+        self.assertNotIn("profile", result)
+        self.assertNotIn("deferred", result)
+        # 给了 --profile 才输出
+        code, result = self.cli("--profile", "A", file)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["profile"], "A")
+        self.assertEqual(result["deferred"], [])
+
+    def test_cli_profile_combines_with_strict_and_ack(self) -> None:
+        file = self.write("t.md", "# 总标题\n\n## 1. 背景\n\n本期不做批量操作。\n")
+        self.assertEqual(self.cli("--profile", "B", file)[0], 0)
+        self.assertEqual(self.cli("--profile", "B", "--strict", file)[0], 1)
+        code, result = self.cli("--profile", "B", "--strict", "--ack", self.ack_for(file), file)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["profile"], "B")
+        self.assertEqual(result["pending_review"], 0)
+        # profile 的 error 不能被 ack 消除
+        broken = self.write("broken.md", "# 总标题\n\n## 背景\n\n本期不做批量操作。\n")
+        code, result = self.cli("--profile", "B", "--strict", "--ack", self.ack_for(broken), broken)
+        self.assertEqual(code, 1)
+        self.assertEqual({item["code"] for item in result["files"][0]["findings"]}, {"PROFILE_SECTION", "SCOPE_WORD"})
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["pending_review"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

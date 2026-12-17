@@ -6,6 +6,8 @@ scan_file 默认仅读取选中文档，根默认为文件父目录；目录 tar
 --assets-dir 仅检查明确资源目录；CLI 要求同时给 --root，允许读根内安全兄弟 MD。
 未指定资源目录不做孤儿图检查。外链不联网，本地 fragment 只生成待确认项。
 --ack FILE 是人工填写的 version=1 JSON；只确认 review，不消除 error。
+--profile A|B|C 开启格式强约束（总标题/二级章节/章节编号/待确认编号）；不给时不做这些检查。
+--deferred Q-001,Q-002 是已获准暂缓的问题编号白名单；必须与 --profile 同用，否则按配置错误处理。
 退出码：0 通过，1 存在 error/strict 下未确认 review，2 配置或输入异常。
 """
 from __future__ import annotations
@@ -34,6 +36,22 @@ OPTIONAL_HEADINGS = {"验收标准", "测试用例", "成功判定", "里程碑"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", ".venv", "dist", "build"}
 INPUT_CODES = {"INPUT_READ", "INPUT_ENCODING", "INPUT_TYPE", "ASSET_INPUT"}
+PROFILES = ("A", "B", "C")
+# 与 scan_structure 同一套 ATX 标题子集；本文件只在此处复用，不改 scan_structure 行为。
+_HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(\S.*?)\s*#*\s*$")
+# 只认显式编号：`1. 背景`、`1.1 范围`、`1.1.1 细节`；裸数字（年份、版本号）不算章节编号。
+_SECTION_NUMBER = re.compile(r"^(\d+(?:\.\d+)*)[ \t]*([.．、])?[ \t]+\S")
+_TBD_WORD = re.compile(r"待确认")
+_QUESTION_ID_FULL = re.compile(r"Q-\d{3}")
+# 「待确认」逐处绑定：词后只允许空格和一个开括号，编号后不得紧跟字母/数字/下划线/连字符。
+_TBD_ID_AFTER = re.compile(r"[ \t]*[（(【\[]?[ \t]*(Q-\d{3})(?![0-9A-Za-z_-])")
+# 词前绑定：编号前不得紧跟字母/数字/下划线/连字符，编号本身必须是完整的一段（Q-001x 不算）。
+_TBD_ID_BEFORE = re.compile(r"(?<![0-9A-Za-z_-])Q-\d{3}(?![0-9A-Za-z_-])")
+# 借号边界：分句标点之后的编号不归本处「待确认」；冒号不算边界（支持 `Q-001：文案待确认`）。
+_TBD_BIND_BREAK = re.compile(r"[，。！？；、,.;!?]")
+# 否定范围边界：冒号也算边界，避免「本版无改动：权限待确认」被整体抑制。
+_TBD_NEGATION_BREAK = re.compile(r"[，。！？；：、,.;!?:]")
+_TBD_NEGATION = re.compile(r"无需|不需要|没有|暂无|不再|无")
 
 
 @dataclass
@@ -133,6 +151,174 @@ def scan_words(text: str, patterns: list[str], level: str, label: str, code: str
     return findings
 
 
+def _raw_heading_number(title: str) -> tuple[int, ...] | None:
+    """标题文本开头的显式编号；只有 `1.` / `1.1` 这类才算，裸数字（年份、版本号）不算。"""
+    match = _SECTION_NUMBER.match(title)
+    if not match:
+        return None
+    raw, separator = match.group(1), match.group(2)
+    if "." not in raw and not separator:
+        return None
+    return tuple(int(part) for part in raw.split("."))
+
+
+def _heading_number(title: str) -> tuple[int, ...] | None:
+    """章节编号；深度 ≥ 3 且末段为 0（`3.2.0 发布`）按版本号处理，不算章节编号。"""
+    number = _raw_heading_number(title)
+    if number is not None and len(number) >= 3 and number[-1] == 0:
+        return None
+    return number
+
+
+def _is_version_number(title: str) -> bool:
+    """`3.2.0 发布` 这类版本号：既不算章节编号，也不算「缺编号」。"""
+    number = _raw_heading_number(title)
+    return number is not None and len(number) >= 3 and number[-1] == 0
+
+
+def _number_label(number: tuple[int, ...]) -> str:
+    return ".".join(str(part) for part in number)
+
+
+def _bound_id_before(row: str, start: int) -> str | None:
+    """同一分句内紧邻在前的最后一个完整编号；跨分句（逗号/句号等之后）不借号。"""
+    prefix = row[:start]
+    cut = max((match.end() for match in _TBD_BIND_BREAK.finditer(prefix)), default=0)
+    found: str | None = None
+    for match in _TBD_ID_BEFORE.finditer(prefix):
+        if match.start() >= cut:
+            found = match.group(0)
+    return found
+
+
+def _is_negated(row: str, start: int) -> bool:
+    """「无需 / 不需要 / 没有 / 暂无 / 不再 / 无」出现在同一分句的词前时，这一处不报。"""
+    prefix = row[:start]
+    cut = max((match.end() for match in _TBD_NEGATION_BREAK.finditer(prefix)), default=0)
+    return bool(_TBD_NEGATION.search(prefix[cut:]))
+
+
+def _tbd_context(row: str, start: int, end: int) -> str:
+    """报错时带上该处「待确认」的上下文，一行多处也能逐处定位。"""
+    return row[max(0, start - 12):end + 12].strip()
+
+
+def _deferred_ids(value: str | list[str] | None) -> list[str]:
+    """逗号分隔或列表形式的暂缓白名单；格式不对抛 ValueError（配置异常）。"""
+    if value is None:
+        return []
+    items = value.split(",") if isinstance(value, str) else list(value)
+    result: list[str] = []
+    for item in items:
+        token = str(item).strip()
+        if not token:
+            continue
+        if not _QUESTION_ID_FULL.fullmatch(token):
+            raise ValueError(f"--deferred 条目必须形如 Q-001：{token}")
+        result.append(token)
+    return result
+
+
+def scan_profile(text: str, profile: str, deferred: str | list[str] | None = None) -> list[Finding]:
+    """--profile 开启的格式强约束；全部为 error，围栏代码块与行内代码已被屏蔽。
+
+    A：不做总标题/章节编号要求，可直接使用有序列表；但文档里已有的编号标题仍按层级、父子、连续、重复检查。
+    B/C：必须有且只有一个不编号的一级总标题，至少一个二级章节，二级及以下标题必须带章节编号。
+    所有档位都检查编号层级对应（编号深度 = 标题层级 − 1）、父子上下文、连续性、重复，
+    以及每一处「待确认」各自绑定的问题编号与暂缓白名单。
+    """
+    if profile not in PROFILES:
+        raise ValueError(f"--profile 只能是 {'/'.join(PROFILES)}")
+    authorized = set(_deferred_ids(deferred))
+    rows = prose_lines(text)
+    original_rows = text.removeprefix("\ufeff").splitlines()
+    headings: list[tuple[int, int, str, tuple[int, ...] | None, bool]] = []
+    for line_no, row in rows:
+        match = _HEADING.match(row)
+        if not match:
+            continue
+        # 行内代码在屏蔽区里变成空格；编号只能按原文判断，否则 `## 1. `code`` 会漏检。
+        raw = original_rows[line_no - 1] if 0 < line_no <= len(original_rows) else row
+        raw_match = _HEADING.match(raw)
+        title = raw_match.group(2) if raw_match else match.group(2)
+        headings.append((line_no, len(match.group(1)), title, _heading_number(title), _is_version_number(title)))
+    findings: list[Finding] = []
+    if profile in ("B", "C"):
+        top = [item for item in headings if item[1] == 1]
+        if not top:
+            findings.append(Finding("error", None, "缺少无编号的一级总标题", "PROFILE_TITLE"))
+        for index, (line_no, _level, title, number, _version) in enumerate(top):
+            if number is not None:
+                findings.append(Finding("error", line_no,
+                                        f"一级总标题不得带章节编号：{title[:30]}", "PROFILE_TITLE"))
+            elif index:
+                findings.append(Finding("error", line_no,
+                                        f"无编号一级总标题必须唯一（共 {len(top)} 个）：{title[:30]}", "PROFILE_TITLE"))
+        if not any(item[1] == 2 for item in headings):
+            findings.append(Finding("error", None, "缺少二级章节", "PROFILE_SECTION"))
+        for line_no, level, title, number, version in headings:
+            if level >= 2 and number is None and not version:
+                findings.append(Finding("error", line_no,
+                                        f"二级及以下章节必须带章节编号：{title[:30]}", "PROFILE_SECTION"))
+    context: dict[int, tuple[int, ...] | None] = {}
+    seen: dict[tuple[int, ...], int] = {}
+    groups: dict[tuple[int, ...], list[tuple[int, tuple[int, ...]]]] = {}
+    for line_no, level, title, number, _version in headings:
+        if number is None:
+            context[level] = None
+            continue
+        if profile in ("B", "C") and level == 1:
+            # 编号一级标题已按 PROFILE_TITLE 报错，不再叠加编号类发现。
+            context[level] = None
+            continue
+        if len(number) != level - 1:
+            findings.append(Finding("error", line_no,
+                                    f"章节编号层级与标题层级不符：{'#' * level} 应配 {level - 1} 段编号，"
+                                    f"实际 {_number_label(number)}：{title[:30]}", "NUMBERING_LEVEL"))
+            context[level] = number
+            continue
+        if number in seen:
+            findings.append(Finding("error", line_no,
+                                    f"章节编号重复：{_number_label(number)}（首次出现在第 {seen[number]} 行）", "NUMBERING_DUP"))
+            context[level] = number
+            continue
+        seen[number] = line_no
+        parent = number[:-1]
+        if parent and context.get(level - 1) != parent:
+            findings.append(Finding("error", line_no,
+                                    f"子节 {_number_label(number)} 的父节 {_number_label(parent)} 不是它之前最近的"
+                                    f" {'#' * (level - 1)} 标题：{title[:30]}", "NUMBERING_ORPHAN"))
+            context[level] = number
+            continue
+        groups.setdefault(parent, []).append((line_no, number))
+        context[level] = number
+    for parent, items in groups.items():
+        expected = 1
+        for line_no, number in items:
+            if number[-1] != expected:
+                findings.append(Finding("error", line_no,
+                                        f"章节编号不连续：应为 {_number_label(parent + (expected,))}，实际 {_number_label(number)}",
+                                        "NUMBERING_GAP"))
+            expected = number[-1] + 1
+    for line_no, row in rows:
+        for word in _TBD_WORD.finditer(row):
+            start, end = word.span()
+            if _is_negated(row, start):
+                continue
+            after = _TBD_ID_AFTER.match(row, end)
+            item = after.group(1) if after else _bound_id_before(row, start)
+            if item is None:
+                findings.append(Finding("error", line_no,
+                                        f"待确认项缺少问题编号（Q-三位数字）：{_tbd_context(row, start, end)}", "TBD_NO_ID"))
+                continue
+            if item not in authorized:
+                findings.append(Finding("error", line_no,
+                                        f"待确认项编号未在 --deferred 暂缓白名单内：{item}"
+                                        f"（{_tbd_context(row, start, end)}）", "TBD_NOT_AUTHORIZED"))
+    findings.sort(key=lambda item: (item.line is None, item.line or 0))
+    return findings
+
+
 def _fingerprint(findings: list[Finding], path: Path, content_hash: str) -> None:
     for finding in findings:
         payload = [str(path), content_hash, finding.code, finding.line, finding.message]
@@ -229,12 +415,16 @@ def _asset_findings(path: Path, root: Path, text: str, assets_dirs: list[Path], 
 
 
 def scan_file(path: Path, *, root: Path | None = None, acknowledgements: dict[str, object] | None = None,
-              assets_dirs: list[Path] | None = None) -> tuple[list[Finding], dict[str, int]]:
+              assets_dirs: list[Path] | None = None, profile: str | None = None,
+              deferred: str | list[str] | None = None) -> tuple[list[Finding], dict[str, int]]:
     """返回 findings/stats；输入文件异常为 error，ack 配置异常抛 ValueError。
 
     assets_dirs 是可选的新增关键字；未传时绝不枚举兄弟文档/资源目录。
     显式 root + assets_dirs 才允许读取同目录安全兄弟 Markdown 以扣除共享引用。
+    profile/deferred 未传时不做任何格式强约束，既有检查行为完全不变。
     """
+    if profile is not None and profile not in PROFILES:
+        raise ValueError(f"--profile 只能是 {'/'.join(PROFILES)}")
     findings: list[Finding] = []
     stats = {"images": 0, "links": 0, "external_unchecked": 0, "assets_dirs_checked": 0}
     original = Path(path).absolute()
@@ -274,6 +464,8 @@ def scan_file(path: Path, *, root: Path | None = None, acknowledgements: dict[st
     findings += scan_words(text, ARTIFACT_WORDS, "review", "疑似交付物/实现细节", "ARTIFACT_WORD")
     findings += scan_words(text, PLACEHOLDER_WORDS, "error", "占位残留", "PLACEHOLDER")
     findings += scan_structure(text)
+    if profile is not None:
+        findings += scan_profile(text, profile, deferred)
     order: dict[Path, list[int]] = {}
     seen_images: set[Path] = set()
     for link in links(text):
@@ -372,12 +564,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, help="明确授权交付根")
     parser.add_argument("--assets-dir", type=Path, action="append", default=[], help="根内资源目录，可重复；须同时给 --root")
     parser.add_argument("--ack", type=Path, help="人工确认 JSON，不自动生成")
+    parser.add_argument("--profile", choices=PROFILES, help="格式强约束档位；不给时不做格式强约束")
+    parser.add_argument("--deferred", help="逗号分隔的已获准暂缓问题编号白名单，如 Q-001,Q-002；须与 --profile 同用")
     parser.add_argument("--json", action="store_true", help="向标准输出打印 JSON")
     records: list[dict[str, object]] = []
     try:
         args = parser.parse_args(argv)
         if args.assets_dir and args.root is None:
             raise ValueError("--assets-dir 须同时指定 --root，避免扩大或混淆授权根")
+        if args.deferred is not None and args.profile is None:
+            raise ValueError("--deferred 须与 --profile 同用（暂缓白名单只在格式强约束档位下参与校验）")
+        deferred = _deferred_ids(args.deferred)
         contexts = _collect_context(args.targets, args.root)
         if not contexts:
             raise ValueError("未找到可扫描的 Markdown 文件")
@@ -398,7 +595,8 @@ def main(argv: list[str] | None = None) -> int:
             _ack_entries(ack)
         all_findings: list[Finding] = []
         for path, boundary in contexts.items():
-            findings, stats = scan_file(path, root=boundary, assets_dirs=args.assets_dir)
+            findings, stats = scan_file(path, root=boundary, assets_dirs=args.assets_dir,
+                                        profile=args.profile, deferred=deferred)
             records.append({"path": str(path), "root": str(boundary), "findings": findings, "stats": stats})
             all_findings.extend(findings)
         if ack is not None:
@@ -409,9 +607,13 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = 2 if any(item.code in INPUT_CODES for item in all_findings) else int(bool(errors or (args.strict and pending)))
         for record in records:
             record["findings"] = [asdict(item) for item in record["findings"]]
-        result = {"version": 1, "files": records, "errors": errors, "pending_review": pending,
-                  "acknowledged": acknowledged, "exit_code": exit_code,
-                  "scope": {"external_urls": "未联网验证", "fragments": "仅提示人工确认", "orphan_images": "仅明确资源目录" if args.assets_dir else "未检查"}}
+        result: dict[str, object] = {"version": 1, "files": records, "errors": errors, "pending_review": pending,
+                                     "acknowledged": acknowledged, "exit_code": exit_code,
+                                     "scope": {"external_urls": "未联网验证", "fragments": "仅提示人工确认",
+                                               "orphan_images": "仅明确资源目录" if args.assets_dir else "未检查"}}
+        if args.profile is not None:
+            result["profile"] = args.profile
+            result["deferred"] = deferred
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
