@@ -118,8 +118,12 @@ Run these from the **skill root**; `python` means an interpreter you have chosen
 python -B scripts/validate_skill.py
 python -B scripts/validate_skill.py --installed "/absolute/installed/prd-assistant" --json
 python -B scripts/scan_prd.py "/absolute/delivery/需求.md" --root "/absolute/delivery" --json
+python -B scripts/scan_prd.py "/absolute/delivery/需求.md" --root "/absolute/delivery" --profile B --json
 python -B -m unittest discover -s scripts -p "test_*.py"
 ```
+
+- The first `scan_prd.py` line is the basic scan. Without `--profile` the format constraints (single unnumbered top-level title, numbered sections, deferred-question IDs) are not enforced.
+- For delivery, run the second form with the level you assigned (`--profile A|B|C`); `--deferred Q-001,Q-002` is added only for questions the user explicitly deferred, and it must be used together with `--profile`.
 
 - `validate_skill.py` checks only the current package by default and does not search your home directory. `--installed` names an install tree explicitly; missing files, different script content or a mismatched manifest fail.
 - `scan_prd.py`: for a single file the default root is its parent folder; for a folder input, that folder. Multiple targets don't infer a common ancestor; shared relative paths need an explicit, authorized `--root`.

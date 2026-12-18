@@ -118,8 +118,12 @@ Skill 会根据请求判断模式。示例：
 python -B scripts/validate_skill.py
 python -B scripts/validate_skill.py --installed "/absolute/installed/prd-assistant" --json
 python -B scripts/scan_prd.py "/absolute/delivery/需求.md" --root "/absolute/delivery" --json
+python -B scripts/scan_prd.py "/absolute/delivery/需求.md" --root "/absolute/delivery" --profile B --json
 python -B -m unittest discover -s scripts -p "test_*.py"
 ```
+
+- 第一条 `scan_prd.py` 是基础扫描：不带 `--profile` 时不做格式强约束（唯一无编号总标题、章节编号、待确认编号都不检查）。
+- 交付时用第二条形式，按本次判定的等级填 `--profile A|B|C`；只有确实有获用户明确暂缓的问题时才加 `--deferred Q-001,Q-002`，且必须与 `--profile` 同用。
 
 - `validate_skill.py` 默认只校验当前包；不搜索用户主目录。`--installed` 明确指定安装树，缺文件、脚本内容不同或清单不一致会失败。
 - `scan_prd.py` 单文件默认根为文件父目录，目录输入默认根为该目录；多个目标不自动推导共同祖先。共享相对路径需要显式指定授权的 `--root`。

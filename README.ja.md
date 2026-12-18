@@ -118,8 +118,12 @@ git clone https://github.com/jackyjin2989-cmd/prd-assistant.git
 python -B scripts/validate_skill.py
 python -B scripts/validate_skill.py --installed "/absolute/installed/prd-assistant" --json
 python -B scripts/scan_prd.py "/absolute/delivery/需求.md" --root "/absolute/delivery" --json
+python -B scripts/scan_prd.py "/absolute/delivery/需求.md" --root "/absolute/delivery" --profile B --json
 python -B -m unittest discover -s scripts -p "test_*.py"
 ```
+
+- 1 行目の `scan_prd.py` は基本スキャンです。`--profile` を付けない場合、フォーマット強制制約（番号のない最上位タイトルの一意性、章番号、「待确认」の番号）は検査しません。
+- 納品時は 2 行目の形式を使い、今回判定した等級を `--profile A|B|C` に指定します。`--deferred Q-001,Q-002` はユーザーが明示的に保留した質問がある場合のみ追加し、必ず `--profile` と併用してください。
 
 - `validate_skill.py` はデフォルトで現在のパッケージのみを検査し、ホームディレクトリは探索しません。`--installed` でインストールツリーを明示的に指定します。ファイルの欠落、スクリプト内容の相違、マニフェストの不一致は失敗になります。
 - `scan_prd.py`：単一ファイルの場合はその親フォルダ、フォルダ入力の場合はそのフォルダがデフォルトのルートです。複数の対象から共通の祖先は推定しません。共有の相対パスには許可された `--root` の明示指定が必要です。

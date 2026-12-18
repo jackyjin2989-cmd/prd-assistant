@@ -6,7 +6,7 @@ scan_file 默认仅读取选中文档，根默认为文件父目录；目录 tar
 --assets-dir 仅检查明确资源目录；CLI 要求同时给 --root，允许读根内安全兄弟 MD。
 未指定资源目录不做孤儿图检查。外链不联网，本地 fragment 只生成待确认项。
 --ack FILE 是人工填写的 version=1 JSON；只确认 review，不消除 error。
---profile A|B|C 开启格式强约束（总标题/二级章节/章节编号/待确认编号）；不给时不做这些检查。
+--profile A|B|C 开启格式强约束（总标题/二级章节/章节编号/待确认编号）；A 档只要求已出现的二级及以下章节带编号；不给时不做这些检查。
 --deferred Q-001,Q-002 是已获准暂缓的问题编号白名单；必须与 --profile 同用，否则按配置错误处理。
 退出码：0 通过，1 存在 error/strict 下未确认 review，2 配置或输入异常。
 """
@@ -43,15 +43,16 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(\S.*?)\s*#*\s*$")
 _SECTION_NUMBER = re.compile(r"^(\d+(?:\.\d+)*)[ \t]*([.．、])?[ \t]+\S")
 _TBD_WORD = re.compile(r"待确认")
 _QUESTION_ID_FULL = re.compile(r"Q-\d{3}")
-# 「待确认」逐处绑定：词后只允许空格和一个开括号，编号后不得紧跟字母/数字/下划线/连字符。
-_TBD_ID_AFTER = re.compile(r"[ \t]*[（(【\[]?[ \t]*(Q-\d{3})(?![0-9A-Za-z_-])")
-# 词前绑定：编号前不得紧跟字母/数字/下划线/连字符，编号本身必须是完整的一段（Q-001x 不算）。
-_TBD_ID_BEFORE = re.compile(r"(?<![0-9A-Za-z_-])Q-\d{3}(?![0-9A-Za-z_-])")
+# 完整编号记号：前后都不得紧跟字母/数字/下划线/连字符（Q-001x、9Q-001 都不算记号）。
+_TBD_ID_TOKEN = re.compile(r"(?<![0-9A-Za-z_-])(Q-\d{3})(?![0-9A-Za-z_-])")
+# 词后邻接范围：空格 + 至多一个开括号，记号必须紧接其后。
+_TBD_ID_AFTER_GAP = re.compile(r"[ \t]*[（(【\[]?[ \t]*")
 # 借号边界：分句标点之后的编号不归本处「待确认」；冒号不算边界（支持 `Q-001：文案待确认`）。
 _TBD_BIND_BREAK = re.compile(r"[，。！？；、,.;!?]")
-# 否定范围边界：冒号也算边界，避免「本版无改动：权限待确认」被整体抑制。
-_TBD_NEGATION_BREAK = re.compile(r"[，。！？；：、,.;!?:]")
-_TBD_NEGATION = re.compile(r"无需|不需要|没有|暂无|不再|无")
+# 直接否定：否定词必须紧挨在「待确认」前，中间不得有标点，且至多 4 个字填充。
+_TBD_NEGATION = re.compile(r"(?:无需|不需要|没有|暂无|不再)[^，。！？；：、,.;!?:（）()【】\[\]《》「」『』…—]{0,4}\Z")
+# 裸「无」只能直接相邻（`无待确认`）；「无权限时反馈待确认」不是否定句。
+_TBD_NEGATION_ADJACENT = re.compile(r"无\Z")
 
 
 @dataclass
@@ -180,22 +181,36 @@ def _number_label(number: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in number)
 
 
-def _bound_id_before(row: str, start: int) -> str | None:
-    """同一分句内紧邻在前的最后一个完整编号；跨分句（逗号/句号等之后）不借号。"""
+def _bind_tbd_id(row: str, start: int, end: int, tokens: list[re.Match[str]], used: set[int]) -> str | None:
+    """本处「待确认」在其邻接范围内取一个尚未占用的记号；一个记号只能绑定一处。
+
+    先看词后（空格 + 至多一个开括号之后必须紧接记号），再看词前（同一分句内、编号与词之间允许
+    空格/冒号/一个闭括号等，取最近的一个）。已被别处占用的记号不再复用，找不到就返回 None。
+    """
+    gap = _TBD_ID_AFTER_GAP.match(row, end)
+    if gap:
+        for token in tokens:
+            if token.start() == gap.end() and token.start() not in used:
+                used.add(token.start())
+                return token.group(1)
     prefix = row[:start]
     cut = max((match.end() for match in _TBD_BIND_BREAK.finditer(prefix)), default=0)
-    found: str | None = None
-    for match in _TBD_ID_BEFORE.finditer(prefix):
-        if match.start() >= cut:
-            found = match.group(0)
-    return found
+    for token in reversed(tokens):
+        if token.end() > start or token.start() < cut or token.start() in used:
+            continue
+        used.add(token.start())
+        return token.group(1)
+    return None
 
 
 def _is_negated(row: str, start: int) -> bool:
-    """「无需 / 不需要 / 没有 / 暂无 / 不再 / 无」出现在同一分句的词前时，这一处不报。"""
+    """只有直接否定才抑制：否定词紧挨在「待确认」前，至多 4 个字填充且中间无标点。
+
+    「无需等待确认」「无待确认事项」是直接否定；「无权限时反馈待确认」「本版本无改动，权限待确认」
+    里的「无」并不直接修饰「待确认」，照常要求编号。
+    """
     prefix = row[:start]
-    cut = max((match.end() for match in _TBD_NEGATION_BREAK.finditer(prefix)), default=0)
-    return bool(_TBD_NEGATION.search(prefix[cut:]))
+    return bool(_TBD_NEGATION.search(prefix) or _TBD_NEGATION_ADJACENT.search(prefix))
 
 
 def _tbd_context(row: str, start: int, end: int) -> str:
@@ -222,10 +237,10 @@ def _deferred_ids(value: str | list[str] | None) -> list[str]:
 def scan_profile(text: str, profile: str, deferred: str | list[str] | None = None) -> list[Finding]:
     """--profile 开启的格式强约束；全部为 error，围栏代码块与行内代码已被屏蔽。
 
-    A：不做总标题/章节编号要求，可直接使用有序列表；但文档里已有的编号标题仍按层级、父子、连续、重复检查。
+    A：不要求总标题、不要求必须有章节，可直接使用有序列表；但只要出现二级及以下章节，每个都必须带章节编号。
     B/C：必须有且只有一个不编号的一级总标题，至少一个二级章节，二级及以下标题必须带章节编号。
     所有档位都检查编号层级对应（编号深度 = 标题层级 − 1）、父子上下文、连续性、重复，
-    以及每一处「待确认」各自绑定的问题编号与暂缓白名单。
+    以及每一处「待确认」各自绑定的问题编号（一个编号记号只能绑定一处）与暂缓白名单。
     """
     if profile not in PROFILES:
         raise ValueError(f"--profile 只能是 {'/'.join(PROFILES)}")
@@ -256,10 +271,11 @@ def scan_profile(text: str, profile: str, deferred: str | list[str] | None = Non
                                         f"无编号一级总标题必须唯一（共 {len(top)} 个）：{title[:30]}", "PROFILE_TITLE"))
         if not any(item[1] == 2 for item in headings):
             findings.append(Finding("error", None, "缺少二级章节", "PROFILE_SECTION"))
-        for line_no, level, title, number, version in headings:
-            if level >= 2 and number is None and not version:
-                findings.append(Finding("error", line_no,
-                                        f"二级及以下章节必须带章节编号：{title[:30]}", "PROFILE_SECTION"))
+    # A 档不要求总标题、也不要求必须有章节；但只要出现了二级及以下章节，每个都必须带章节编号。
+    for line_no, level, title, number, version in headings:
+        if level >= 2 and number is None and not version:
+            findings.append(Finding("error", line_no,
+                                    f"二级及以下章节必须带章节编号：{title[:30]}", "PROFILE_SECTION"))
     context: dict[int, tuple[int, ...] | None] = {}
     seen: dict[tuple[int, ...], int] = {}
     groups: dict[tuple[int, ...], list[tuple[int, tuple[int, ...]]]] = {}
@@ -301,12 +317,13 @@ def scan_profile(text: str, profile: str, deferred: str | list[str] | None = Non
                                         "NUMBERING_GAP"))
             expected = number[-1] + 1
     for line_no, row in rows:
+        tokens = list(_TBD_ID_TOKEN.finditer(row))
+        used: set[int] = set()
         for word in _TBD_WORD.finditer(row):
             start, end = word.span()
             if _is_negated(row, start):
                 continue
-            after = _TBD_ID_AFTER.match(row, end)
-            item = after.group(1) if after else _bound_id_before(row, start)
+            item = _bind_tbd_id(row, start, end, tokens, used)
             if item is None:
                 findings.append(Finding("error", line_no,
                                         f"待确认项缺少问题编号（Q-三位数字）：{_tbd_context(row, start, end)}", "TBD_NO_ID"))

@@ -1,6 +1,6 @@
 # 截图能力判定与视觉验证
 
-原型按需，截图不是必做步骤。本文件统一能力判定、比对判据和验证结论；技术前提、单页就绪、时限、重试及证据字段仅由 [screenshot-tooling.md](screenshot-tooling.md) 定义。适配实现见 [responsive-guide.md](responsive-guide.md)，图文冲突按 [图片指南](../图片嵌入与截图指南.md#图文一致性) 回到已确认需求处理，不另立口径。
+原型按需；原型生成或修改后必须检查一次截图能力，条件允许就拍摄（详见下文“生成后的主动截图”）。本文件统一能力判定、比对判据和验证结论；技术前提、单页就绪、时限、重试及证据字段仅由 [screenshot-tooling.md](screenshot-tooling.md) 定义。适配实现见 [responsive-guide.md](responsive-guide.md)，图文冲突按 [图片指南](../图片嵌入与截图指南.md#图文一致性) 回到已确认需求处理，不另立口径。
 
 ## 生成后的主动截图
 
