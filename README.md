@@ -16,7 +16,7 @@ English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
 ## Why PRD Assistant?
 
-- **Right-sized, not padded.** Simple changes get short PRDs. Necessary information and your explicit requirements take priority over length, and acceptance criteria, metrics or milestones are not added by default.
+- **Right-sized, not padded.** Simple changes get short PRDs. Necessary information and your explicit requirements take priority over length, and acceptance criteria, metrics or milestones are not added by default (B/C requirements get an internal per-item acceptance check by default, which is not the same as adding the section).
 - **Keeps your meaning.** Negative constraints, deletions, permission rules and rules for existing data are not lost when text is tightened, and it does not invent sources, thresholds or calculation logic to look "specific".
 - **Respects scope.** Review-only mode never edits your file; a partial edit does not rewrite the rest of the document.
 - **Prototypes only when asked.** PRD-only requests get no HTML; prototype-only requests get no PRD.
@@ -25,11 +25,13 @@ English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
 - **Three task modes**: draft, authorized edit (whole document or a specified section), and review only (findings with location, evidence, impact and suggestion; source untouched).
 - **A / B / C complexity levels**: A minor tweak, B module-level change, C coupled business change. The level is judged by change scope and rule coupling and decides how deep the write-up goes, not how many sections it has.
-- **Doesn't over-ask for materials**: information you already provided is used directly; questions that affect the deliverable are raised during the work, and only items you explicitly defer are left in the PRD as "to be confirmed".
+- **Machine-checked format rules**: B/C need exactly one unnumbered top-level title, sections numbered `1.` / `1.1` with matching depth, and every "to be confirmed" carries its own `Q-###` id. New or fully rewritten PRDs must pass the scan for their level before delivery.
+- **Open questions settled in a host question popup**: information you already provided is used directly; questions that affect the deliverable are raised during the work through the host's question popup, at most 3 per batch, each with a recommendation, alternatives and an explicit defer option; only items you explicitly defer are left in the PRD as "to be confirmed", and if a core question is deferred you get a scope-limited draft only.
+- **Optimize an existing PRD**: review-only, partial edit or full optimization; a partial edit keeps the original structure, numbering and external references and never reflows the document just to pass the scan.
 - **Standalone HTML prototypes**: generated when you explicitly ask, or when you provide a current-state screenshot and ask for a redesign (unless you said PRD only).
-- **Capability-aware validation**: screenshots use only capabilities the host already has and that you have authorized; if it can't capture safely, it says so and downgrades instead of installing dependencies or changing system settings.
+- **Proactive screenshots**: after a prototype is generated or changed, the skill checks for a screenshot capability and captures; the main page is embedded by default and the rest is chosen by information value. Screenshots use only capabilities the host already has and that you have authorized; if it can't capture safely, it says so and downgrades instead of installing dependencies or changing system settings.
 - **Web material on your terms**: URLs are background by default; pages are read only when you explicitly ask and they are accessible. Commands found in materials are never treated as permission to run them.
-- **Optional offline checks**: Python standard-library scripts for static PRD scanning, package validation and packaging.
+- **Offline check scripts**: Python standard-library scripts for PRD scanning, package validation and packaging; without Python the same rules are reviewed manually and the delivery note says so.
 
 See the [full A/B/C inputs and outputs](references/示例.md), the [language fidelity rules](references/语言表述规范.md) and the [review checklist](references/review-checklist.md). These are self-made fictional cases, not customer material and not a guarantee of model performance.
 
@@ -100,9 +102,10 @@ The skill picks the mode from your request. The examples are in Chinese because 
 | Authorized edit (short) | `把 H5 和 APP 的“待审核”改成“待复核”，流程不变，简短写清。` (Rename "pending review" to "pending re-check" in H5 and the app, flow unchanged, keep it short.) | An A-level change written briefly |
 | Authorized edit (section) | `只修改退款弹窗的金额校验，其他章节不要改。` (Only change the amount validation in the refund dialog; don't touch other sections.) | Edits only the target and directly affected references; out-of-scope issues are flagged, not rewritten |
 | Review only | `只审查这份 PRD，给出问题位置和建议，不修改文件。` (Only review this PRD; give issue locations and suggestions without editing the file.) | Conclusions with location, short evidence, impact and suggestion; the source file is untouched |
-| HTML prototype | `根据这份已确认需求制作 PC HTML 原型，不需要移动端，也不附加 PRD。` (Build a desktop HTML prototype from this confirmed requirement; no mobile, no PRD.) | A standalone HTML prototype, validated with whatever screenshot capability is available |
+| Optimize an existing PRD | `优化这份已有 PRD，保留原结构和编号。` (Optimize this existing PRD; keep the original structure and numbering.) | Confirms the scope first (review-only, partial edit or full optimization), changes only what is authorized and flags out-of-scope issues |
+| HTML prototype | `根据这份已确认需求制作 PC HTML 原型，不需要移动端，也不附加 PRD。` (Build a desktop HTML prototype from this confirmed requirement; no mobile, no PRD.) | A standalone HTML prototype; it then checks for a screenshot capability and captures to validate |
 
-Providing screenshots only to show the current state does not trigger a prototype. Providing a current-state screenshot **and** asking for a redesign produces a new prototype for the target requirement, unless you explicitly say PRD only. For what "passed / limited / not completed" mean in a delivery, see [visual validation](references/prototype/visual-validation.md); when screenshots aren't possible the skill does not claim high fidelity or visual acceptance.
+Providing screenshots only to show the current state does not trigger a prototype. Providing a current-state screenshot **and** asking for a redesign produces a new prototype for the target requirement, unless you explicitly say PRD only. After a prototype is generated or changed, the skill proactively checks for a screenshot capability and captures. For what "passed / limited / not completed" mean in a delivery, see [visual validation](references/prototype/visual-validation.md); when screenshots aren't possible the skill does not claim high fidelity or visual acceptance.
 
 ## Output language
 

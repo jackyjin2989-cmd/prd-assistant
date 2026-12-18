@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "skill": "prd-assistant",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "baseline_commit": "e5ab216fd1caab7d3b76a9ffe6229e5771e5b4c7",
   "files": {
     ".gitattributes": "93699a1108fd9da226b06f84ee12e317f4ea4d2f18a8fd05260443fd1bf2faef",
@@ -9,9 +9,9 @@
     ".gitignore": "9184ad254b4182467baf9c6e08f367f3dd2578db120364bac7da3bd4af1c4bf4",
     "CONTRIBUTING.md": "45fc2a5a80704ba5cf2bb6de67ceaf9ee6d03d2e0a04ac5122f4001b18c8919c",
     "LICENSE": "5303bfedbd0949367e02530f76f7a27f7ca76c681b7b080e3634c2c0999ca8ef",
-    "README.ja.md": "b0909e722d04c5bc4655cb1cb49b83ef88a0ce216be45f07a4b0d317dc3a4f84",
-    "README.md": "83ce8f30ab29b6fad2519e527548c1276443947d06e12f1514b6742f898931f7",
-    "README.zh-CN.md": "8a87ff37a560005cce4cbf2864dcb8e4d8034375245456df532d05e705274640",
+    "README.ja.md": "b669d27b3729a3a5e267c5c4332adfb97f6aaf1049906a3a8883c071125df381",
+    "README.md": "ee99d6646b295fa20ae13f18822d5ac92f4c06468654d79cdefe634222d34e53",
+    "README.zh-CN.md": "8bf231bed55ef6a14aa4c8194cf07e57d396a222b427577891d8ddb145a800aa",
     "SKILL.md": "bdae1d92f216819fe2bc800af3d3652d6cdc4c6491c461511179ad52b3f3bc91",
     "references/behavior-evaluation.md": "f40623e9dced30e407118a605ce357543b7397a2665582bd1ccea74c383df7bc",
     "references/input-intake.md": "0f53e1675a2726debad17db62339147154f09c6ec5efb80304b17d9ac7f05a8d",
